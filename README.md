@@ -50,7 +50,7 @@ sha256sum -c SHA256SUMS       # Linux
 <summary><b>可选：发布语义校验</b></summary>
 
 ```sh
-python3 tools/imgrepack.py verify-release release/RemixTV_rm1g_v1.8.img
+python3 tools/imgrepack.py verify-release /path/to/RemixTV_rm1g_v1.8.img
 ```
 
 该检查同时验证容器校验和与 `burn_key=1`。
@@ -62,6 +62,7 @@ python3 tools/imgrepack.py verify-release release/RemixTV_rm1g_v1.8.img
 所需环境：
 
 - 已安装 PhoenixUSBPro 的 Windows 电脑
+- ADB / platform-tools
 - USB A-to-A 线与 Remix mini
 - 上述 Release 镜像与 `SHA256SUMS`
 
@@ -90,3 +91,9 @@ adb shell su -c id
 ## 致谢
 
 Jide Remix mini Android 5.1 BSP、RemixTV 与 Allwinner 工具链社区，以及 [ayufan-pine64/boot-tools](https://github.com/ayufan-pine64/boot-tools)、[r4nd3l/revived_remix_mini_pc](https://github.com/r4nd3l/revived_remix_mini_pc)。
+
+## 支持作者
+
+本 README 内容均由作者的 AI 助手完成。如果这个项目帮到了你，欢迎通过下方二维码支持作者。
+
+![微信收款码](assets/wechat-pay.png)

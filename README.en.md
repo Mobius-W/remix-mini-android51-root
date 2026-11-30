@@ -50,7 +50,7 @@ sha256sum -c SHA256SUMS       # Linux
 <summary><b>Optional: release semantic check</b></summary>
 
 ```sh
-python3 tools/imgrepack.py verify-release release/RemixTV_rm1g_v1.8.img
+python3 tools/imgrepack.py verify-release /path/to/RemixTV_rm1g_v1.8.img
 ```
 
 This also verifies the container checksums and `burn_key=1`.
@@ -62,6 +62,7 @@ This also verifies the container checksums and `burn_key=1`.
 Requirements:
 
 - Windows PC with PhoenixUSBPro installed
+- ADB / platform-tools
 - USB A-to-A cable and Remix mini
 - The Release image and `SHA256SUMS` above
 
@@ -90,3 +91,9 @@ Keep the Android Root image and Jide `burn_key=1` unchanged. The verified secure
 ## Credits
 
 Jide Remix mini Android 5.1 BSP, the RemixTV and Allwinner toolchain communities, [ayufan-pine64/boot-tools](https://github.com/ayufan-pine64/boot-tools), and [r4nd3l/revived_remix_mini_pc](https://github.com/r4nd3l/revived_remix_mini_pc).
+
+## Support the author
+
+This README was completed by the author's AI assistant. If this project helped you, you are welcome to support the author with the QR code below.
+
+![WeChat Pay QR code](assets/wechat-pay.png)
