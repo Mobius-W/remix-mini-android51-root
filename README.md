@@ -1,80 +1,74 @@
 # Remix mini Android 5.1 Root
 
-仅用于给 Remix mini 建立初始 Android 5.1 root 通道，随后通过 UMS 刷入 Armbian，不建议作为日常系统使用。
+Initial root image for the supported Remix mini → UMS → Armbian installation path.
+用于建立 Remix mini → UMS → Armbian 支持流程所需的初始 Root。
 
-- 下一步：[U-Boot / UMS](https://github.com/Mobius-W/remix-mini-ums-uboot)
-- 最终系统：[Remix mini Armbian](https://github.com/Mobius-W/remix-mini-armbian)
-- 下载：[Release](https://github.com/Mobius-W/remix-mini-android51-root/releases/latest)
+- Next / 下一步：[U-Boot / UMS](https://github.com/Mobius-W/remix-mini-ums-uboot)
+- Final system / 最终系统：[Remix mini Armbian](https://github.com/Mobius-W/remix-mini-armbian)
+- Download / 下载：[Release](https://github.com/Mobius-W/remix-mini-android51-root/releases/latest)
 
-## 发布件
+## Release / 发布件
 
-`RemixTV_rm1g_v1.8.img`
+`RemixTV_rm1g_v1.8.img` — Android 5.1 with root and ADB.
 
-- 大小：499,491,840 字节
-- SHA256：`b055281a9af286c81065e0d0f1a5894e174a37612062656de6e35832d06f7ac4`
-- 格式：Allwinner IMAGEWTY，33 项
-- Android：5.1，RemixTV v1.8，带 `su` 和 ADB
-- 来源：已验证的 RemixTV v1.8 构建产物，独立验收 115/115 PASS
+| Size / 大小 | SHA256 |
+|---:|---|
+| 499,491,840 bytes | `b055281a9af286c81065e0d0f1a5894e174a37612062656de6e35832d06f7ac4` |
+
+Keep the image unchanged, including Jide's `burn_key=1` configuration.
+保持镜像原样，包括 Jide 的 `burn_key=1` 配置。
 
 ```sh
-# 在 Release 下载目录（镜像与 SHA256SUMS 同级）
-shasum -a 256 -c SHA256SUMS
-# Linux:
-sha256sum -c SHA256SUMS
-
-# 若从源码仓库运行，镜像位于 release/ 子目录
-(cd release && shasum -a 256 -c ../SHA256SUMS)
+shasum -a 256 -c SHA256SUMS   # macOS
+sha256sum -c SHA256SUMS       # Linux
 ```
 
-本发布件与已验证的 v1.8 源镜像逐字节一致，没有重新打包或修改 `sys_config.fex`。Jide 原厂配置中的 `burn_key=1` 必须保持原样；把它改成 `burn_key=0` 会导致 FEL 阶段无法刷入，因此本仓库不提供、也不使用所谓 `burn-key0` 副本。
-
-容器与发布语义校验工具保留在 `tools/imgrepack.py`，可只读检查容器校验和、发布件 SHA256，以及 `[target] burn_key=1`：
+Optional semantic check / 可选发布语义校验：
 
 ```sh
 python3 tools/imgrepack.py verify-release release/RemixTV_rm1g_v1.8.img
 ```
 
-## Windows / PhoenixUSBPro 刷入
+## Requirements / 所需环境
 
-1. 安装 PhoenixUSBPro 和 Google platform-tools。
-2. 打开 PhoenixUSBPro，点击「固件包」，选择 `RemixTV_rm1g_v1.8.img`，再点「启动」。
-3. 盒子断电，用 USB 公对公（A to A）线连接电脑和盒子顶部 USB 口。
-4. 插好线后，用针按住 Reset，再插电；听到电脑识别硬件的提示音后松开 Reset。
-5. 工具界面先显示 `❌` 时继续等待几秒，变成 `✅` 后下方窗格会开始显示进度条。参考机器 i5-4210M 上约 30 秒刷完，其他机器以实际速度为准。
-6. 首次启动后开启 ADB，连接电脑：
+- Windows PC with PhoenixUSBPro installed / 已安装 PhoenixUSBPro 的 Windows 电脑
+- USB A-to-A cable and Remix mini / USB A-to-A 线与 Remix mini
+- The Release image and `SHA256SUMS` / Release 镜像与 `SHA256SUMS`
+
+## Install / 安装
+
+1. Open PhoenixUSBPro, choose **Firmware package / 固件包**, select the image, then start.
+   打开 PhoenixUSBPro，选择“固件包”，选中镜像并启动。
+2. Leave **Authentication key file / 认证 Key 文件** blank for this package.
+   本固件包的“认证 Key 文件”保持空白。
+3. Power off the box. Connect the top USB port to the PC with the A-to-A cable.
+   盒子断电，用 A-to-A 线连接顶部 USB 口与电脑。
+4. Hold Reset with a pin, then power on. Release Reset after the PC detects the device.
+   用针按住 Reset 再上电；电脑识别到硬件后松开 Reset。
+5. Wait until PhoenixUSBPro changes from the error indicator to ready, then wait for flashing to complete.
+   等待 PhoenixUSBPro 从错误状态变为就绪状态，并等待刷写完成。
+6. Power on normally and confirm ADB root.
+   正常开机并确认 ADB Root。
 
 ```sh
 adb devices
 adb shell su -c id
 ```
 
-预期 `uid=0`。若设备弹 root 授权，请允许。
+Expected / 预期：`uid=0(root)`. Allow the on-device root prompt if shown.
+若设备弹出 Root 授权提示，请允许。
 
-## 已有完整 root
+If ADB is absent, confirm the USB connection and USB debugging mode before continuing.
+若没有 ADB，请先确认 USB 连接和 USB 调试模式。
 
-如果设备当前 Android 5.1 已有完整 root，可跳过本仓库镜像，直接进入 [UMS 仓库](https://github.com/Mobius-W/remix-mini-ums-uboot)。
+## Continue / 继续
 
-## macOS / Linux
+If the device already has complete Android 5.1 root, skip flashing and continue to [U-Boot / UMS](https://github.com/Mobius-W/remix-mini-ums-uboot).
+若设备已有完整 Android 5.1 Root，可跳过刷写，直接进入 [U-Boot / UMS](https://github.com/Mobius-W/remix-mini-ums-uboot)。
 
-IMAGEWTY 的初始刷写使用 Windows PhoenixUSBPro。macOS 原生没有本项目验证过的一键 Phoenix 流程；Linux 社区虽有 LiveSuit/Wine 路线，但本项目未实机复测。建议在 Windows 完成初始 root，再回到 macOS/Linux 做 ADB → UMS → Armbian。不要把 FEL 直接加载 UMS 当作替代方案。
+Flashing replaces the existing system. Back up important data first. The verified secure configuration can permanently program the device ROTPK; do not alter it or substitute a different image.
+刷写会替换现有系统，请先备份重要数据。已验证的 secure 配置可能永久写入设备 ROTPK，请勿修改或替换镜像。
 
-## 刷后检查
+## Credits / 致谢
 
-```sh
-adb shell getprop ro.build.version.release   # 5.1
-adb shell su -c id                          # uid=0
-adb shell su -c 'getenforce'                # SELinux 状态
-```
-
-确认 root 后，按 UMS 仓库 README 写 sector16 并冷启进入 `UMS disk 0`。
-
-## 回退与风险
-
-本镜像会替换 Android system/bootloader 内容，刷前备份设备现有数据。UMS/Armbian 阶段也会覆盖 eMMC；不要在无备份且未确认目标的情况下执行。后续只使用 UMS 仓库中带哈希的精确 TOC0 文件，不修改 `sys_config.fex`、不重签启动链，也不把全盘擦除当作撤销安全熔丝的方法。
-
-## 致谢
-
-- Jide Remix mini 原厂 Android 5.1 BSP
-- [ayufan-pine64/boot-tools](https://github.com/ayufan-pine64/boot-tools)
-- [r4nd3l/revived_remix_mini_pc](https://github.com/r4nd3l/revived_remix_mini_pc)
-- RemixTV / 当贝社区与 Allwinner 工具链社区
+Jide Remix mini Android 5.1 BSP; RemixTV and Allwinner toolchain communities; [ayufan-pine64/boot-tools](https://github.com/ayufan-pine64/boot-tools); [r4nd3l/revived_remix_mini_pc](https://github.com/r4nd3l/revived_remix_mini_pc).

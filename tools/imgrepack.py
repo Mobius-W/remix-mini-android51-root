@@ -82,6 +82,7 @@ Usage:
   imgrepack.py roundtrip <in.img> <out.img>        byte-exactness self test
   imgrepack.py build     <in.img> <out.img> [name=path ...]
 """
+import errno
 import hashlib
 import os
 import re
@@ -89,6 +90,7 @@ import stat
 import struct
 import sys
 import tempfile
+from contextlib import nullcontext
 
 MAIN_HDR = 0x400
 ITEM_HDR = 0x400
@@ -157,10 +159,18 @@ def cstr(buf, off, n):
 
 
 class Container:
-    def __init__(self, path):
+    def __init__(self, path, fileobj=None):
         self.path = path
-        self.size = os.path.getsize(path)
-        with open(path, "rb") as f:
+        self._file = fileobj
+        if fileobj is None:
+            self.size = os.path.getsize(path)
+            f = open(path, "rb")
+        else:
+            f = fileobj
+            f.seek(0, os.SEEK_END)
+            self.size = f.tell()
+            f.seek(0)
+        with (nullcontext(f) if fileobj is not None else f):
             head = f.read(MAIN_HDR)
             if head[:8] != b"IMAGEWTY":
                 raise SystemExit(f"not an IMAGEWTY container: {path}")
@@ -234,6 +244,9 @@ class Container:
 
     def read_item(self, it):
         """Return the true payload: only `orig` bytes, not the align16 tail."""
+        if self._file is not None:
+            self._file.seek(it["offset"])
+            return self._file.read(it["orig"] if it["orig"] else it["stored"])
         with open(self.path, "rb") as f:
             f.seek(it["offset"])
             return f.read(it["orig"] if it["orig"] else it["stored"])
@@ -277,12 +290,37 @@ def prepare_output(src_path, out_path):
     return out_dir
 
 
-def sha256_file(path):
+def sha256_stream(f):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file(path):
+    with open(path, "rb") as f:
+        return sha256_stream(f)
+
+
+def fsync_directory(path):
+    """Persist a rename where directory fsync is supported."""
+    unsupported = {errno.EINVAL, errno.ENOTSUP, errno.EACCES, errno.EPERM}
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return False
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return False
+        raise
+    finally:
+        os.close(fd)
+    return True
 
 
 def write_container(src_path, out_path, replacements, recompute_verify=True):
@@ -364,10 +402,11 @@ def write_container(src_path, out_path, replacements, recompute_verify=True):
                     nxt = total
                 if nxt > gap:
                     f.write(bytes([GAP_FILL]) * (nxt - gap))
+            os.fchmod(f.fileno(), mode)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp_path, mode)
         os.replace(tmp_path, out_path)
+        fsync_directory(out_dir)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -379,9 +418,9 @@ def write_container(src_path, out_path, replacements, recompute_verify=True):
 
 def cmd_verify(path):
     """Check every V<name>.fex against its partition payload.  Read-only."""
-    c = Container(path)
+    c = path if isinstance(path, Container) else Container(path)
     pairs = verify_pairs(c)
-    print(f"{path}")
+    print(f"{c.path}")
     print(f"  items={c.count}  verify companions={len(pairs)}")
     bad = 0
     for vname, target in sorted(pairs.items()):
@@ -399,36 +438,44 @@ def cmd_verify(path):
 
 def cmd_verify_release(path):
     """Verify the exact published Android 5.1 root release, including burn_key."""
-    size = os.path.getsize(path)
-    if size != RELEASE_BYTES:
-        raise SystemExit(f"release size mismatch: expected {RELEASE_BYTES}, found {size}")
-    digest = sha256_file(path)
-    if digest != RELEASE_SHA256:
-        raise SystemExit(f"release SHA256 mismatch: expected {RELEASE_SHA256}, found {digest}")
-    print(f"  OK   release SHA256 {digest}")
-    if cmd_verify(path):
-        return 1
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        size = before.st_size
+        if size != RELEASE_BYTES:
+            raise SystemExit(f"release size mismatch: expected {RELEASE_BYTES}, found {size}")
+        digest = sha256_stream(f)
+        if digest != RELEASE_SHA256:
+            raise SystemExit(f"release SHA256 mismatch: expected {RELEASE_SHA256}, found {digest}")
+        print(f"  OK   release SHA256 {digest}")
 
-    c = Container(path)
-    item = next((it for it in c.items if it["name"] == "sys_config.fex"), None)
-    if item is None:
-        raise SystemExit("sys_config.fex is missing; cannot verify burn_key")
-    text = c.read_item(item).decode("utf-8", errors="replace")
-    in_target = False
-    values = []
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            in_target = line[1:-1].strip().lower() == "target"
-            continue
-        if in_target:
-            match = re.match(r"burn_key\s*=\s*([^\s]+)", line, re.IGNORECASE)
-            if match:
-                values.append(match.group(1))
-    if values != ["1"]:
-        raise SystemExit(f"expected exactly one [target] burn_key=1, found {values!r}")
+        # Hash and parse through one descriptor so a path swap cannot validate
+        # different bytes.  The metadata check also rejects concurrent writes.
+        c = Container(path, fileobj=f)
+        if cmd_verify(c):
+            return 1
+        item = next((it for it in c.items if it["name"] == "sys_config.fex"), None)
+        if item is None:
+            raise SystemExit("sys_config.fex is missing; cannot verify burn_key")
+        text = c.read_item(item).decode("utf-8", errors="replace")
+        in_target = False
+        values = []
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_target = line[1:-1].strip().lower() == "target"
+                continue
+            if in_target:
+                match = re.fullmatch(r"burn_key\s*=\s*([^\s]+)", line, re.IGNORECASE)
+                if match:
+                    values.append(match.group(1))
+        if values != ["1"]:
+            raise SystemExit(f"expected exactly one [target] burn_key=1, found {values!r}")
+        after = os.fstat(f.fileno())
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if identity(before) != identity(after):
+            raise SystemExit("release image changed during verification")
     print("  OK   [target] burn_key=1")
     print("RELEASE-VERIFY-PASS")
     return 0
