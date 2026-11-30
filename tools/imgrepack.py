@@ -380,6 +380,8 @@ def cmd_roundtrip(src, out):
                                       f"{x[i]:02X} -> {y[i]:02X}")
                 pos += len(x)
     print(f"roundtrip: {ssize:,} -> {n:,} bytes")
+    if not same and first is None:
+        first = min(ssize, n)
     if notes:
         print("  the source image itself had stale verify companions:")
         for vname, target, old, new in notes:
