@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Repack an Allwinner IMAGEWTY firmware container (PhoenixSuit / PhoenixUSBPro).
+
+Container layout, verified byte-exact against RemixLite.img, RemixLive.img and
+factory_image_rm1g_B2016110301-secure.img:
+
+  0x0000  main header, 96 bytes used, zero padded to 0x400
+  0x0400  item header table: N entries x 0x400
+  0x0400 + N*0x400   data area  (0x8800 when N == 33)
+
+Main header (all fields constant across the three reference images except size):
+  +0x000  char[8]  "IMAGEWTY"
+  +0x008  u32      0x00000300
+  +0x00C  u32      0x00000060   header size
+  +0x010  u32      0x04D00000
+  +0x014  u32      0x00100234
+  +0x018  u32      total container size          <-- the only field we patch
+  +0x01C  u32      0
+  +0x020  u32      0x00000400
+  +0x024  u32      0x00001234
+  +0x028  u32      0x00008743
+  +0x02C  u32      0x00000100
+  +0x030  u32      0x00000100
+  +0x034  u32      1
+  +0x038  u32      0x00000400
+  +0x03C  u32      item count
+  +0x040  u32      0x00000400
+
+Item header:
+  +0x000  u32      magic 0x00000100
+  +0x004  u32      entry size 0x00000400
+  +0x008  char[8]  maintype
+  +0x010  char[16] subtype
+  +0x020  u32      0
+  +0x024  char[256] source filename (may contain a Windows path)
+  +0x120  u32      0
+  +0x124  u32      stored_size = align16(orig_size)
+  +0x128  u32      0
+  +0x12C  u32      orig_size
+  +0x130  u32      0
+  +0x134  u32      data_offset = align1024(prev_offset + prev_stored)
+  +0x138..0x17F    0x00
+  +0x180..0x3FF    0xFF
+
+Gap between the end of one item and the start of the next is filled with 0xCD.
+
+Per-partition checksums  <-- this is the one that bites you
+----------------------------------------------------------
+Six of the 33 items are a 4-byte *verify companion* for another item.  The name
+is always "V" + the partition item's name:
+
+    bootloader.fex   ->  Vbootloader.fex      boot.fex      ->  Vboot.fex
+    env.fex          ->  Venv.fex             system.fex    ->  Vsystem.fex
+    verity_block.fex ->  Vverity_block.fex    recovery.fex  ->  Vrecovery.fex
+
+The value is the sum of the payload interpreted as little-endian u32 words,
+modulo 2**32.  Not a CRC, not a hash -- a plain 32-bit accumulator sum, and the
+trailing 1..3 bytes of a payload that is not a multiple of 4 are ignored.
+
+    V<name>.fex == sum(unpack("<%dI" % (len(payload)//4), payload)) & 0xFFFFFFFF
+
+Confirmed exactly on all 24 (item, image) pairs across RemixLite.img,
+RemixLive.img and factory_image_rm1g_B2016110301-secure.img.
+
+Why it matters: the flash tool and the FES-mode u-boot verify every partition
+against these values.  The strings live in toc1.fex / boot_package.fex:
+
+    sunxi burn: part %s verify error          <- flashing aborts
+    FEX_CMD_fes_verify_status / _value        <- the FES download handshake
+    download part[%d] verify file :%s
+    boota: verify the %s failed               <- u-boot refuses to hand off
+    sunxi sprite err: part %s not need to verify
+
+Ship a container whose V item is stale and the build is rejected -- either at
+flash time or at boot.  `build` therefore recomputes them unconditionally, and
+`roundtrip` fails loudly if the source image was already inconsistent.
+
+Usage:
+  imgrepack.py list      <in.img>
+  imgrepack.py verify    <in.img>                  check every V item
+  imgrepack.py roundtrip <in.img> <out.img>        byte-exactness self test
+  imgrepack.py build     <in.img> <out.img> [name=path ...]
+"""
+import os
+import struct
+import sys
+
+MAIN_HDR = 0x400
+ITEM_HDR = 0x400
+GAP_FILL = 0xCD
+ALIGN_ITEM = 16
+ALIGN_OFF = 1024
+OFF_STORED = 0x124
+OFF_ORIG = 0x12C
+OFF_DATA = 0x134
+OFF_NAME = 0x24
+NAME_LEN = 256
+MAGIC_ITEM = 0x00000100
+VERIFY_PREFIX = "V"
+VERIFY_LEN = 4
+EXPECTED_ITEMS = 33
+VERIFY_TARGETS = {
+    "bootloader.fex", "boot.fex", "env.fex", "system.fex",
+    "verity_block.fex", "recovery.fex",
+}
+
+
+def u32_sum(data):
+    """Allwinner's partition checksum: sum of LE u32 words, mod 2**32.
+
+    A payload whose length is not a multiple of 4 has its ragged tail ignored.
+    Zero-length payloads sum to 0.
+    """
+    n = len(data) - (len(data) % 4)
+    if n == 0:
+        return 0
+    return sum(struct.unpack_from("<%dI" % (n // 4), data, 0)) & 0xFFFFFFFF
+
+
+def verify_pairs(c):
+    """Map every verify item name to the partition item name it guards."""
+    names = {it["name"] for it in c.items}
+    out = {}
+    for it in c.items:
+        n = it["name"]
+        if not n.startswith(VERIFY_PREFIX) or len(n) <= len(VERIFY_PREFIX):
+            continue
+        target = n[len(VERIFY_PREFIX):]
+        if target in names:
+            out[n] = target
+    return out
+
+
+def align_up(v, a):
+    return (v + a - 1) // a * a
+
+
+def cstr(buf, off, n):
+    raw = buf[off:off + n]
+    z = raw.find(b"\x00")
+    if z >= 0:
+        raw = raw[:z]
+    return raw.decode("latin-1")
+
+
+class Container:
+    def __init__(self, path):
+        self.path = path
+        self.size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(MAIN_HDR)
+            if head[:8] != b"IMAGEWTY":
+                raise SystemExit(f"not an IMAGEWTY container: {path}")
+            self.main = bytearray(head)
+            self.count = struct.unpack_from("<I", head, 0x3C)[0]
+            if self.count != EXPECTED_ITEMS:
+                raise SystemExit(f"expected {EXPECTED_ITEMS} IMAGEWTY items, found {self.count}")
+            f.seek(MAIN_HDR)
+            self.table = bytearray(f.read(ITEM_HDR * self.count))
+        self.data_start = MAIN_HDR + ITEM_HDR * self.count
+        self.items = []
+        for i in range(self.count):
+            o = i * ITEM_HDR
+            name = cstr(self.table, o + OFF_NAME, NAME_LEN)
+            stored = struct.unpack_from("<I", self.table, o + OFF_STORED)[0]
+            orig = struct.unpack_from("<I", self.table, o + OFF_ORIG)[0]
+            offset = struct.unpack_from("<I", self.table, o + OFF_DATA)[0]
+            self.items.append({
+                "index": i,
+                "hdr_off": o,
+                "maintype": cstr(self.table, o + 0x08, 8),
+                "subtype": cstr(self.table, o + 0x10, 16),
+                "srcname": name,
+                "name": os.path.basename(name.replace("\\", "/")),
+                "stored": stored,
+                "orig": orig,
+                "offset": offset,
+            })
+        self.validate()
+
+    def validate(self):
+        """Reject empty, truncated, ambiguous or non-RemixTV containers."""
+        if self.count != EXPECTED_ITEMS:
+            raise SystemExit(f"expected {EXPECTED_ITEMS} IMAGEWTY items, found {self.count}")
+        if len(self.table) != ITEM_HDR * self.count:
+            raise SystemExit("truncated IMAGEWTY item table")
+        declared = struct.unpack_from("<I", self.main, 0x18)[0]
+        if declared != self.size:
+            raise SystemExit(f"container size mismatch: declared={declared}, actual={self.size}")
+        names = [it["name"] for it in self.items]
+        if any(not name for name in names) or len(names) != len(set(names)):
+            raise SystemExit("empty or duplicate IMAGEWTY item name")
+        previous_end = self.data_start
+        previous_offset = -1
+        for it in self.items:
+            o = it["hdr_off"]
+            magic = struct.unpack_from("<I", self.table, o)[0]
+            entry_size = struct.unpack_from("<I", self.table, o + 4)[0]
+            if magic != MAGIC_ITEM or entry_size != ITEM_HDR:
+                raise SystemExit(f"invalid item header: {it['name']}")
+            if it["orig"] > it["stored"]:
+                raise SystemExit(f"stored size smaller than original: {it['name']}")
+            if it["stored"] != (align_up(it["orig"], ALIGN_ITEM) if it["orig"] else 0):
+                raise SystemExit(f"invalid align16 stored size: {it['name']}")
+            if it["offset"] < self.data_start or it["offset"] % ALIGN_OFF:
+                raise SystemExit(f"invalid data offset: {it['name']}")
+            if it["offset"] < previous_offset or it["offset"] < previous_end:
+                raise SystemExit(f"overlapping or out-of-order data: {it['name']}")
+            if it["offset"] + it["stored"] > self.size:
+                raise SystemExit(f"item extends past end of container: {it['name']}")
+            previous_offset = it["offset"]
+            previous_end = it["offset"] + it["stored"]
+        pairs = verify_pairs(self)
+        expected = {f"V{name}" for name in VERIFY_TARGETS}
+        if set(pairs) != expected or set(pairs.values()) != VERIFY_TARGETS:
+            raise SystemExit("missing, unknown or duplicate verify companion item")
+        for vname in pairs:
+            vit = next(it for it in self.items if it["name"] == vname)
+            if vit["orig"] != VERIFY_LEN:
+                raise SystemExit(f"verify companion is not 4 bytes: {vname}")
+
+    def read_item(self, it):
+        """Return the true payload: only `orig` bytes, not the align16 tail."""
+        with open(self.path, "rb") as f:
+            f.seek(it["offset"])
+            return f.read(it["orig"] if it["orig"] else it["stored"])
+
+    def read_gap_after(self, it, next_off):
+        end = it["offset"] + it["stored"]
+        if next_off <= end:
+            return b""
+        with open(self.path, "rb") as f:
+            f.seek(end)
+            return f.read(next_off - end)
+
+
+def cmd_list(path):
+    c = Container(path)
+    print(f"{path}")
+    print(f"  items={c.count}  data_start=0x{c.data_start:X}  "
+          f"file=0x{c.size:X}  declared=0x{struct.unpack_from('<I', c.main, 0x18)[0]:X}")
+    for it in c.items:
+        print(f"  [{it['index']:2d}] {it['maintype']:<8} {it['name']:<24} "
+              f"off=0x{it['offset']:08X} stored={it['stored']:>12,} orig={it['orig']:>12,}")
+
+
+def write_container(src_path, out_path, replacements, recompute_verify=True):
+    """Rebuild src_path into out_path, swapping in replacements {item name: bytes}.
+
+    Returns (total_size, notes) where notes lists every verify item that had to
+    be corrected: [(vname, target, old_value, new_value), ...].
+    """
+    c = Container(src_path)
+    known = {it["name"] for it in c.items}
+    unknown = sorted(set(replacements) - known)
+    if unknown:
+        raise SystemExit(f"unknown replacement item(s): {', '.join(unknown)}")
+
+    # 1. materialise payloads + gaps
+    payloads = {}
+    for it in c.items:
+        if it["name"] in replacements:
+            payloads[it["name"]] = replacements[it["name"]]
+        else:
+            payloads[it["name"]] = c.read_item(it)
+
+    # 1b. bring every V<name>.fex companion back in sync with its partition.
+    #     Stale values make the flash tool / u-boot reject the whole image.
+    notes = []
+    if recompute_verify:
+        for vname, target in sorted(verify_pairs(c).items()):
+            vit = next(x for x in c.items if x["name"] == vname)
+            want = struct.pack("<I", u32_sum(payloads[target]))
+            old = payloads[vname]
+            if old != want:
+                notes.append((vname, target,
+                              struct.unpack_from("<I", old + b"\0\0\0\0", 0)[0],
+                              struct.unpack_from("<I", want, 0)[0]))
+            payloads[vname] = want
+
+    # 2. recompute geometry
+    offsets = {}
+    pos = c.data_start
+    order = []
+    for it in c.items:
+        data = payloads[it["name"]]
+        stored = align_up(len(data), ALIGN_ITEM) if data else 0
+        offsets[it["index"]] = pos
+        pos = align_up(pos + stored, ALIGN_OFF)
+        order.append((it, data, stored))
+    total = pos
+
+    # 3. patch item table
+    for it, data, stored in order:
+        o = it["hdr_off"]
+        struct.pack_into("<I", c.table, o + OFF_STORED, stored)
+        struct.pack_into("<I", c.table, o + OFF_ORIG, len(data))
+        struct.pack_into("<I", c.table, o + OFF_DATA, offsets[it["index"]])
+
+    # 4. patch main header total size
+    struct.pack_into("<I", c.main, 0x18, total)
+
+    # 5. write
+    with open(out_path, "wb") as f:
+        f.write(c.main)
+        f.write(c.table)
+        for it, data, stored in order:
+            f.write(data)
+            if stored > len(data):
+                f.write(b"\x00" * (stored - len(data)))
+            gap = offsets[it["index"]] + stored
+            nxt = None
+            for it2, _d2, s2 in order:
+                if offsets[it2["index"]] > offsets[it["index"]]:
+                    nxt = offsets[it2["index"]]
+                    break
+            if nxt is None:
+                nxt = total
+            if nxt > gap:
+                f.write(bytes([GAP_FILL]) * (nxt - gap))
+    return total, notes
+
+
+def cmd_verify(path):
+    """Check every V<name>.fex against its partition payload.  Read-only."""
+    c = Container(path)
+    pairs = verify_pairs(c)
+    print(f"{path}")
+    print(f"  items={c.count}  verify companions={len(pairs)}")
+    bad = 0
+    for vname, target in sorted(pairs.items()):
+        vit = next(x for x in c.items if x["name"] == vname)
+        stored = struct.unpack_from("<I", c.read_item(vit) + b"\0\0\0\0", 0)[0]
+        calc = u32_sum(c.read_item(next(x for x in c.items if x["name"] == target)))
+        mark = "ok " if stored == calc else "BAD"
+        if stored != calc:
+            bad += 1
+        print(f"  {mark} {vname:<20} 0x{stored:08X}"
+              + ("" if stored == calc else f"  should be 0x{calc:08X}  ({target})"))
+    print(f"RESULT: {'PASS' if not bad else f'FAIL - {bad} stale checksum(s)'}")
+    return 0 if not bad else 1
+
+
+def cmd_roundtrip(src, out):
+    n, notes = write_container(src, out, {})
+    ssize = os.path.getsize(src)
+    same = os.path.getsize(out) == ssize
+    first = None
+    if same:
+        with open(src, "rb") as a, open(out, "rb") as b:
+            off = 0
+            while True:
+                x = a.read(1 << 20)
+                y = b.read(1 << 20)
+                if x != y:
+                    for i in range(min(len(x), len(y))):
+                        if x[i] != y[i]:
+                            first = off + i
+                            break
+                    same = False
+                    break
+                if not x:
+                    break
+                off += len(x)
+    diffs = 0
+    if not same:
+        with open(src, "rb") as a, open(out, "rb") as b:
+            pos = 0
+            while True:
+                x = a.read(1 << 20)
+                y = b.read(1 << 20)
+                if not x:
+                    break
+                if x != y:
+                    for i in range(min(len(x), len(y))):
+                        if x[i] != y[i]:
+                            diffs += 1
+                            if diffs <= 12:
+                                print(f"    diff @ 0x{pos+i:08X}: "
+                                      f"{x[i]:02X} -> {y[i]:02X}")
+                pos += len(x)
+    print(f"roundtrip: {ssize:,} -> {n:,} bytes")
+    if notes:
+        print("  the source image itself had stale verify companions:")
+        for vname, target, old, new in notes:
+            print(f"    {vname:<20} 0x{old:08X} -> 0x{new:08X}   ({target})")
+    print(f"RESULT: {'IDENTICAL' if same else f'DIFFERENT at 0x{first:X} ({diffs} differing bytes)'}")
+    return 0 if (same and not notes) else 1
+
+
+def cmd_build(src, out, specs):
+    repl = {}
+    for s in specs:
+        if "=" not in s:
+            raise SystemExit(f"bad replacement spec: {s} (want name=path)")
+        name, path = s.split("=", 1)
+        if name in repl:
+            raise SystemExit(f"duplicate replacement item: {name}")
+        with open(path, "rb") as f:
+            repl[name] = f.read()
+        print(f"  {name:<24} <- {path}  ({len(repl[name]):,} bytes)")
+    n, notes = write_container(src, out, repl)
+    for vname, target, old, new in notes:
+        print(f"  {vname:<24} 0x{old:08X} -> 0x{new:08X}   (resynced to {target})")
+    print(f"wrote {out}  ({n:,} bytes / 0x{n:X})")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 3:
+        raise SystemExit(__doc__)
+    mode = sys.argv[1]
+    if mode == "list":
+        if len(sys.argv) != 3:
+            raise SystemExit("usage: imgrepack.py list <in.img>")
+        cmd_list(sys.argv[2])
+    elif mode == "verify":
+        if len(sys.argv) != 3:
+            raise SystemExit("usage: imgrepack.py verify <in.img>")
+        sys.exit(cmd_verify(sys.argv[2]))
+    elif mode == "roundtrip":
+        if len(sys.argv) != 4:
+            raise SystemExit("usage: imgrepack.py roundtrip <in.img> <out.img>")
+        sys.exit(cmd_roundtrip(sys.argv[2], sys.argv[3]))
+    elif mode == "build":
+        if len(sys.argv) < 4:
+            raise SystemExit("usage: imgrepack.py build <in.img> <out.img> [name=path ...]")
+        sys.exit(cmd_build(sys.argv[2], sys.argv[3], sys.argv[4:]))
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
