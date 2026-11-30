@@ -78,12 +78,17 @@ flash time or at boot.  `build` therefore recomputes them unconditionally, and
 Usage:
   imgrepack.py list      <in.img>
   imgrepack.py verify    <in.img>                  check every V item
+  imgrepack.py verify-release <in.img>             verify the published v1.8 release
   imgrepack.py roundtrip <in.img> <out.img>        byte-exactness self test
   imgrepack.py build     <in.img> <out.img> [name=path ...]
 """
+import hashlib
 import os
+import re
+import stat
 import struct
 import sys
+import tempfile
 
 MAIN_HDR = 0x400
 ITEM_HDR = 0x400
@@ -99,6 +104,8 @@ MAGIC_ITEM = 0x00000100
 VERIFY_PREFIX = "V"
 VERIFY_LEN = 4
 EXPECTED_ITEMS = 33
+RELEASE_BYTES = 499491840
+RELEASE_SHA256 = "b055281a9af286c81065e0d0f1a5894e174a37612062656de6e35832d06f7ac4"
 VERIFY_TARGETS = {
     "bootloader.fex", "boot.fex", "env.fex", "system.fex",
     "verity_block.fex", "recovery.fex",
@@ -109,12 +116,18 @@ def u32_sum(data):
     """Allwinner's partition checksum: sum of LE u32 words, mod 2**32.
 
     A payload whose length is not a multiple of 4 has its ragged tail ignored.
-    Zero-length payloads sum to 0.
+    Zero-length payloads sum to 0.  Work in bounded chunks so a large sparse
+    system payload does not create one enormous tuple of Python integers.
     """
-    n = len(data) - (len(data) % 4)
-    if n == 0:
-        return 0
-    return sum(struct.unpack_from("<%dI" % (n // 4), data, 0)) & 0xFFFFFFFF
+    view = memoryview(data)
+    n = len(view) - (len(view) % 4)
+    total = 0
+    chunk_bytes = 1 << 20
+    for off in range(0, n, chunk_bytes):
+        end = min(off + chunk_bytes, n)
+        words = struct.unpack_from("<%dI" % ((end - off) // 4), view, off)
+        total = (total + sum(words)) & 0xFFFFFFFF
+    return total
 
 
 def verify_pairs(c):
@@ -244,6 +257,34 @@ def cmd_list(path):
               f"off=0x{it['offset']:08X} stored={it['stored']:>12,} orig={it['orig']:>12,}")
 
 
+def prepare_output(src_path, out_path):
+    """Reject aliases and return the directory for an atomic temporary file."""
+    if os.path.islink(out_path):
+        raise SystemExit(f"refusing symlink output: {out_path}")
+    if os.path.lexists(out_path):
+        if not os.path.isfile(out_path):
+            raise SystemExit(f"output is not a regular file: {out_path}")
+        try:
+            if os.path.samefile(src_path, out_path):
+                raise SystemExit("source and output refer to the same file")
+        except OSError as exc:
+            raise SystemExit(f"cannot compare source and output: {exc}")
+    if os.path.realpath(src_path) == os.path.realpath(out_path):
+        raise SystemExit("source and output resolve to the same path")
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if not os.path.isdir(out_dir):
+        raise SystemExit(f"output directory does not exist: {out_dir}")
+    return out_dir
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def write_container(src_path, out_path, replacements, recompute_verify=True):
     """Rebuild src_path into out_path, swapping in replacements {item name: bytes}.
 
@@ -251,6 +292,7 @@ def write_container(src_path, out_path, replacements, recompute_verify=True):
     be corrected: [(vname, target, old_value, new_value), ...].
     """
     c = Container(src_path)
+    out_dir = prepare_output(src_path, out_path)
     known = {it["name"] for it in c.items}
     unknown = sorted(set(replacements) - known)
     if unknown:
@@ -300,24 +342,38 @@ def write_container(src_path, out_path, replacements, recompute_verify=True):
     # 4. patch main header total size
     struct.pack_into("<I", c.main, 0x18, total)
 
-    # 5. write
-    with open(out_path, "wb") as f:
-        f.write(c.main)
-        f.write(c.table)
-        for it, data, stored in order:
-            f.write(data)
-            if stored > len(data):
-                f.write(b"\x00" * (stored - len(data)))
-            gap = offsets[it["index"]] + stored
-            nxt = None
-            for it2, _d2, s2 in order:
-                if offsets[it2["index"]] > offsets[it["index"]]:
-                    nxt = offsets[it2["index"]]
-                    break
-            if nxt is None:
-                nxt = total
-            if nxt > gap:
-                f.write(bytes([GAP_FILL]) * (nxt - gap))
+    # 5. write atomically in the destination directory.  A failed build must
+    # never leave a truncated image that looks like a valid output file.
+    mode = stat.S_IMODE(os.stat(out_path).st_mode) if os.path.exists(out_path) else 0o644
+    fd, tmp_path = tempfile.mkstemp(prefix=".imgrepack-", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(c.main)
+            f.write(c.table)
+            for it, data, stored in order:
+                f.write(data)
+                if stored > len(data):
+                    f.write(b"\x00" * (stored - len(data)))
+                gap = offsets[it["index"]] + stored
+                nxt = None
+                for it2, _d2, s2 in order:
+                    if offsets[it2["index"]] > offsets[it["index"]]:
+                        nxt = offsets[it2["index"]]
+                        break
+                if nxt is None:
+                    nxt = total
+                if nxt > gap:
+                    f.write(bytes([GAP_FILL]) * (nxt - gap))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
     return total, notes
 
 
@@ -339,6 +395,43 @@ def cmd_verify(path):
               + ("" if stored == calc else f"  should be 0x{calc:08X}  ({target})"))
     print(f"RESULT: {'PASS' if not bad else f'FAIL - {bad} stale checksum(s)'}")
     return 0 if not bad else 1
+
+
+def cmd_verify_release(path):
+    """Verify the exact published Android 5.1 root release, including burn_key."""
+    size = os.path.getsize(path)
+    if size != RELEASE_BYTES:
+        raise SystemExit(f"release size mismatch: expected {RELEASE_BYTES}, found {size}")
+    digest = sha256_file(path)
+    if digest != RELEASE_SHA256:
+        raise SystemExit(f"release SHA256 mismatch: expected {RELEASE_SHA256}, found {digest}")
+    print(f"  OK   release SHA256 {digest}")
+    if cmd_verify(path):
+        return 1
+
+    c = Container(path)
+    item = next((it for it in c.items if it["name"] == "sys_config.fex"), None)
+    if item is None:
+        raise SystemExit("sys_config.fex is missing; cannot verify burn_key")
+    text = c.read_item(item).decode("utf-8", errors="replace")
+    in_target = False
+    values = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_target = line[1:-1].strip().lower() == "target"
+            continue
+        if in_target:
+            match = re.match(r"burn_key\s*=\s*([^\s]+)", line, re.IGNORECASE)
+            if match:
+                values.append(match.group(1))
+    if values != ["1"]:
+        raise SystemExit(f"expected exactly one [target] burn_key=1, found {values!r}")
+    print("  OK   [target] burn_key=1")
+    print("RELEASE-VERIFY-PASS")
+    return 0
 
 
 def cmd_roundtrip(src, out):
@@ -420,6 +513,10 @@ def main():
         if len(sys.argv) != 3:
             raise SystemExit("usage: imgrepack.py verify <in.img>")
         sys.exit(cmd_verify(sys.argv[2]))
+    elif mode == "verify-release":
+        if len(sys.argv) != 3:
+            raise SystemExit("usage: imgrepack.py verify-release <in.img>")
+        sys.exit(cmd_verify_release(sys.argv[2]))
     elif mode == "roundtrip":
         if len(sys.argv) != 4:
             raise SystemExit("usage: imgrepack.py roundtrip <in.img> <out.img>")

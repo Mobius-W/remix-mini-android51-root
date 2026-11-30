@@ -28,10 +28,10 @@ sha256sum -c SHA256SUMS
 
 本发布件与已验证的 v1.8 源镜像逐字节一致，没有重新打包或修改 `sys_config.fex`。Jide 原厂配置中的 `burn_key=1` 必须保持原样；把它改成 `burn_key=0` 会导致 FEL 阶段无法刷入，因此本仓库不提供、也不使用所谓 `burn-key0` 副本。
 
-容器校验工具保留在 `tools/imgrepack.py`，可用于只读检查：
+容器与发布语义校验工具保留在 `tools/imgrepack.py`，可只读检查容器校验和、发布件 SHA256，以及 `[target] burn_key=1`：
 
 ```sh
-python3 tools/imgrepack.py verify release/RemixTV_rm1g_v1.8.img
+python3 tools/imgrepack.py verify-release release/RemixTV_rm1g_v1.8.img
 ```
 
 ## Windows / PhoenixUSBPro 刷入
